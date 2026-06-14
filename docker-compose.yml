@@ -1,0 +1,16 @@
+services:
+  grok-search-mcp:
+    image: ghcr.io/starlight02/grok-search:latest
+    container_name: grok-search-mcp
+    restart: unless-stopped
+
+    env_file:
+      - ./.env
+
+    environment:
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8000"
+      MCP_PATH: /mcp/
+
+    ports:
+      - "8000:8000"
