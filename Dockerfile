@@ -12,7 +12,7 @@ COPY . /app
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
     && pip install --no-cache-dir .
 
-ENV MCP_HOST=0.0.0.0
+ENV MCP_HOST="::"
 ENV MCP_PORT=8000
 ENV MCP_PATH=/mcp/
 
