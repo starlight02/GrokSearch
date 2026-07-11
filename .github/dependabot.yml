@@ -1,8 +1,11 @@
+# Dependency update bot for GrokSearch.
+# Ecosystems this repo actually consumes:
+# - pip: pyproject.toml runtime/dev deps
+# - github-actions: workflow action pins
+# - docker: Dockerfile base image
+# Auto-merge is NOT configured here. CI enables it via
+# jobs.enable-dependabot-automerge (see .github/workflows/ci.yml).
 version: 2
-# auto-merge: true 与 alma-onebot-bridge 对齐。
-# 注意：GitHub 原生 Dependabot 不会单独靠这个 key 合 PR；
-# 真正把 PR 标成 auto-merge 的是 .github/workflows/dependabot-automerge.yml
-# （仓库需开启 Allow auto-merge；有 required checks 时等检查绿再合）。
 updates:
   - package-ecosystem: pip
     directory: "/"
@@ -12,7 +15,6 @@ updates:
       time: "03:00"
       timezone: Asia/Shanghai
     open-pull-requests-limit: 10
-    auto-merge: true
     labels:
       - dependencies
       - python
@@ -33,7 +35,6 @@ updates:
       time: "03:00"
       timezone: Asia/Shanghai
     open-pull-requests-limit: 10
-    auto-merge: true
     labels:
       - dependencies
       - github-actions
@@ -53,7 +54,6 @@ updates:
       time: "03:00"
       timezone: Asia/Shanghai
     open-pull-requests-limit: 5
-    auto-merge: true
     labels:
       - dependencies
       - docker
