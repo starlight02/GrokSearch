@@ -233,12 +233,13 @@ async def get_sources(
     return {"session_id": session_id, "sources": sources, "sources_count": len(sources)}
 
 
-async def _call_tavily_extract(url: str) -> str | None:
+async def _call_tavily_extract(url: str, ctx=None) -> tuple[str | None, str | None]:
+    """Return (content, error_reason). error_reason is set when content is None."""
     import httpx
     api_url = config.tavily_api_url
     api_key = config.tavily_api_key
     if not api_key:
-        return None
+        return None, "not configured"
     endpoint = f"{api_url.rstrip('/')}/extract"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     body = {"urls": [url], "format": "markdown"}
@@ -249,10 +250,18 @@ async def _call_tavily_extract(url: str) -> str | None:
             data = response.json()
             if data.get("results") and len(data["results"]) > 0:
                 content = data["results"][0].get("raw_content", "")
-                return content if content and content.strip() else None
-            return None
-    except Exception:
-        return None
+                if content and content.strip():
+                    return content, None
+                return None, "empty content"
+            failed = data.get("failed_results") or []
+            if failed:
+                err = failed[0].get("error") or str(failed[0])
+                await log_info(ctx, f"Tavily extract failed: {err}", config.debug_enabled)
+                return None, str(err)
+            return None, "no results"
+    except Exception as e:
+        await log_info(ctx, f"Tavily extract error: {e}", config.debug_enabled)
+        return None, str(e)
 
 
 async def _call_tavily_search(query: str, max_results: int = 6) -> list[dict] | None:
@@ -305,15 +314,17 @@ async def _call_firecrawl_search(query: str, limit: int = 14) -> list[dict] | No
         return None
 
 
-async def _call_firecrawl_scrape(url: str, ctx=None) -> str | None:
+async def _call_firecrawl_scrape(url: str, ctx=None) -> tuple[str | None, str | None]:
+    """Return (content, error_reason)."""
     import httpx
     api_url = config.firecrawl_api_url
     api_key = config.firecrawl_api_key
     if not api_key:
-        return None
+        return None, "not configured"
     endpoint = f"{api_url.rstrip('/')}/scrape"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     max_retries = config.retry_max_attempts
+    last_error = "empty markdown"
     for attempt in range(max_retries):
         body = {
             "url": url,
@@ -328,12 +339,78 @@ async def _call_firecrawl_scrape(url: str, ctx=None) -> str | None:
                 data = response.json()
                 markdown = data.get("data", {}).get("markdown", "")
                 if markdown and markdown.strip():
-                    return markdown
+                    return markdown, None
+                last_error = "empty markdown"
                 await log_info(ctx, f"Firecrawl: markdown为空, 重试 {attempt + 1}/{max_retries}", config.debug_enabled)
         except Exception as e:
+            last_error = str(e)
             await log_info(ctx, f"Firecrawl error: {e}", config.debug_enabled)
-            return None
-    return None
+            return None, last_error
+    return None, last_error
+
+
+async def _call_direct_fetch(url: str, ctx=None) -> tuple[str | None, str | None]:
+    """Direct HTTP fallback for text-like responses (raw source, markdown, json, etc.)."""
+    import httpx
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; grok-search/1.0)",
+        "Accept": "text/plain,text/markdown,application/json,application/xml,text/*;q=0.9,*/*;q=0.1",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            response = await client.get(url, headers=headers)
+            if response.status_code >= 400:
+                return None, f"HTTP {response.status_code}"
+            content_type = (response.headers.get("content-type") or "").lower()
+            text = response.text or ""
+            if not text.strip():
+                return None, "empty body"
+
+            # HTML belongs to extractors/Grok — raw HTML is not useful markdown.
+            if "html" in content_type and "xml" not in content_type:
+                return None, f"html content-type ({content_type.split(';')[0]})"
+
+            text_like = (
+                content_type.startswith("text/")
+                or "json" in content_type
+                or "xml" in content_type
+                or "javascript" in content_type
+                or "markdown" in content_type
+                or "yaml" in content_type
+                or "toml" in content_type
+                or not content_type
+                or "raw.githubusercontent.com" in url
+                or "gist.githubusercontent.com" in url
+            )
+            if not text_like:
+                return None, f"unsupported content-type ({content_type.split(';')[0] or 'unknown'})"
+
+            # Cap extremely large payloads to keep MCP responses usable.
+            max_chars = 500_000
+            if len(text) > max_chars:
+                text = text[:max_chars] + f"\n\n...[truncated, original {len(text)} chars]"
+            return text, None
+    except Exception as e:
+        await log_info(ctx, f"Direct fetch error: {e}", config.debug_enabled)
+        return None, str(e)
+
+
+async def _call_grok_fetch(url: str, ctx=None) -> tuple[str | None, str | None]:
+    """Last-resort: let the configured Grok model browse/fetch the URL."""
+    try:
+        api_url = config.grok_api_url
+        api_key = config.grok_api_key
+    except ValueError as e:
+        return None, str(e)
+    try:
+        provider = GrokSearchProvider(api_url, api_key, config.grok_model)
+        content = await provider.fetch(url, ctx)
+        if content and content.strip():
+            return content, None
+        return None, "empty response"
+    except Exception as e:
+        await log_info(ctx, f"Grok fetch error: {e}", config.debug_enabled)
+        return None, str(e)
 
 
 @mcp.tool(
@@ -352,29 +429,55 @@ async def _call_firecrawl_scrape(url: str, ctx=None) -> str | None:
         - May not capture dynamically loaded content requiring JavaScript execution.
         - Large pages may take longer to process; consider timeout implications.
     """,
-    meta={"version": "1.3.0", "author": "guda.studio"},
+    meta={"version": "1.3.1", "author": "guda.studio"},
 )
 async def web_fetch(
     url: Annotated[str, "Valid HTTP/HTTPS web address pointing to the target page. Must be complete and accessible."],
     ctx: Context = None
 ) -> str:
     await log_info(ctx, f"Begin Fetch: {url}", config.debug_enabled)
+    failures: list[str] = []
 
-    result = await _call_tavily_extract(url)
+    result, err = await _call_tavily_extract(url, ctx)
     if result:
         await log_info(ctx, "Fetch Finished (Tavily)!", config.debug_enabled)
         return result
+    failures.append(f"Tavily: {err or 'failed'}")
 
     await log_info(ctx, "Tavily unavailable or failed, trying Firecrawl...", config.debug_enabled)
-    result = await _call_firecrawl_scrape(url, ctx)
+    result, err = await _call_firecrawl_scrape(url, ctx)
     if result:
         await log_info(ctx, "Fetch Finished (Firecrawl)!", config.debug_enabled)
         return result
+    failures.append(f"Firecrawl: {err or 'failed'}")
 
-    await log_info(ctx, "Fetch Failed!", config.debug_enabled)
+    await log_info(ctx, "Firecrawl unavailable or failed, trying Direct...", config.debug_enabled)
+    result, err = await _call_direct_fetch(url, ctx)
+    if result:
+        await log_info(ctx, "Fetch Finished (Direct)!", config.debug_enabled)
+        return result
+    failures.append(f"Direct: {err or 'failed'}")
+
+    # Definitive client errors: no point spending 30-120s on Grok for dead URLs.
+    if err and err.startswith("HTTP 4"):
+        await log_info(ctx, f"Fetch Failed! definitive client error: {err}", config.debug_enabled)
+        return f"提取失败: 目标 URL 不可用 ({err}; {'; '.join(failures)})"
+
+    await log_info(ctx, "Direct unavailable or failed, trying Grok...", config.debug_enabled)
+    result, err = await _call_grok_fetch(url, ctx)
+    if result:
+        await log_info(ctx, "Fetch Finished (Grok)!", config.debug_enabled)
+        return result
+    failures.append(f"Grok: {err or 'failed'}")
+
+    await log_info(ctx, f"Fetch Failed! details={failures}", config.debug_enabled)
     if not config.tavily_api_key and not config.firecrawl_api_key:
-        return "配置错误: TAVILY_API_KEY 和 FIRECRAWL_API_KEY 均未配置"
-    return "提取失败: 所有提取服务均未能获取内容"
+        return (
+            "配置错误: TAVILY_API_KEY 和 FIRECRAWL_API_KEY 均未配置；"
+            f"备用通道也失败 ({'; '.join(failures)})"
+        )
+    return f"提取失败: 所有提取服务均未能获取内容 ({'; '.join(failures)})"
+
 
 
 async def _call_tavily_map(url: str, instructions: str = None, max_depth: int = 1,
